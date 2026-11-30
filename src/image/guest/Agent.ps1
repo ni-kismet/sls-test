@@ -5,6 +5,7 @@
 #   runtime\licenses\   license files copied by start.sh from /licenses
 #   agent\runtime.json  what was applied (no secrets): status pending | none | applied | failed
 #   agent\ready.json    written once the NI services, HTTP and the requested settings work (the healthcheck needs it)
+#   agent\status.json   heartbeat every 30 s in every phase: phase, service states, uptime, web server restarts
 #   cmd\<id>.ps1        command channel: runs as SYSTEM, output streamed to cmd-out\<id>.out, exit code in <id>.exit;
 #                       cmd\<id>.cancel kills it. Commands run concurrently and never block readiness.
 #   agent\agent.log     shown in "docker logs" by start.sh
@@ -21,6 +22,12 @@ $ReadyServices = @('NI Skyline Service Manager', 'NI SystemLink Message Bus', 'N
 $AutoServices = @(Get-CimInstance Win32_Service -Filter "StartMode='Auto'" -ErrorAction SilentlyContinue |
         Where-Object { $_.PathName -match '(?i)\\National Instruments\\' -and $_.Name -notin $ReadyServices } | ForEach-Object { $_.Name } | Sort-Object)
 $AutoServicesGraceSec = 180
+# NIWebServer can hang in StartPending on nested-virtualization hosts (an httpd child stops after loading its modules)
+# and never recovers by itself: kill its process tree and start it again, at most $WebServerMaxRestarts times.
+# Test hook: while $Share\debug\stuck-webserver exists NIWebServer counts as StartPending (removed on restart).
+$WebServerStuckSec = 180
+$WebServerMaxRestarts = 1
+$DebugStuckFile = "$Share\debug\stuck-webserver"
 $WsCmd = Join-Path $env:ProgramFiles 'National Instruments\Shared\Web Server Config\NIWebServerConfigurationCmd.exe'
 $WsSetupArgs = 'setup insecure-remote --admin-pass pass:{0} --yes --port 80 --finish --no-interactive'
 $AdminUser = 'admin'
@@ -82,7 +89,34 @@ function Get-ServiceStates {
         $s = Get-Service -Name $n -ErrorAction SilentlyContinue
         $o[$n] = if ($s) { "$($s.Status)" } else { 'missing' }
     }
+    if ($o.Contains('NIWebServer') -and (Test-Path $DebugStuckFile)) { $o['NIWebServer'] = 'StartPending' }
+    Write-ServiceChanges $o
     return $o
+}
+
+$LastStates = @{}
+function Write-ServiceChanges($States) {
+    $changes = @(foreach ($k in $States.Keys) { if ($script:LastStates[$k] -ne $States[$k]) { "$k=$($States[$k])" } })
+    if ($changes) { Write-AgentLog "services: $($changes -join ', ')" }
+    $script:LastStates = @{}
+    foreach ($k in $States.Keys) { $script:LastStates[$k] = $States[$k] }
+}
+
+function Restart-StuckWebServer([double]$PendingSec) {
+    $script:WebServerRestarts++
+    $svc = Get-CimInstance Win32_Service -Filter "Name='NIWebServer'" -ErrorAction SilentlyContinue
+    $wsPid = if ($svc) { $svc.ProcessId } else { 0 }
+    Write-AgentLog "NIWebServer StartPending for $([math]::Round($PendingSec))s: restarting it ($script:WebServerRestarts of $WebServerMaxRestarts, pid $wsPid)"
+    Remove-Item $DebugStuckFile -Force -ErrorAction SilentlyContinue
+    if ($wsPid) { & taskkill.exe /T /F /PID $wsPid 2>&1 | Out-Null }
+    for ($i = 0; $i -lt 30; $i++) {
+        $s = Get-Service -Name NIWebServer -ErrorAction SilentlyContinue
+        if (-not $s -or $s.Status -eq 'Stopped') { break }
+        Start-Sleep -Seconds 1
+    }
+    # sc.exe returns at once; Start-Service would block while the service is StartPending.
+    $sc = (& sc.exe start NIWebServer 2>&1 | Where-Object { "$_".Trim() } | Select-Object -First 4 | ForEach-Object { "$_".Trim() }) -join ' '
+    Write-AgentLog "NIWebServer restart: sc start: $sc"
 }
 
 function Get-EvalInfo {
@@ -291,6 +325,8 @@ $wsProc = $null
 $pwStart = $null
 $authDeadline = $null
 $lastStatus = [datetime]::MinValue
+$WebServerRestarts = 0
+$wsPendingSince = $null
 
 function Set-Failed([string]$Message) {
     $script:Runtime.errors += $Message
@@ -305,6 +341,14 @@ while ($true) {
     switch ($Phase) {
         'wait-http' {
             $states = Get-ServiceStates
+            if ($states['NIWebServer'] -eq 'StartPending') {
+                if ($null -eq $wsPendingSince) { $wsPendingSince = Get-UptimeSec }
+                elseif ($WebServerRestarts -lt $WebServerMaxRestarts -and (Get-UptimeSec) - $wsPendingSince -ge $WebServerStuckSec) {
+                    Restart-StuckWebServer ((Get-UptimeSec) - $wsPendingSince)
+                    $wsPendingSince = $null
+                    $states = Get-ServiceStates
+                }
+            } else { $wsPendingSince = $null }
             $coreOk = -not ($ReadyServices | Where-Object { $states[$_] -ne 'Running' })
             if ($coreOk -and $null -eq $coreAt) { $coreAt = Get-Date }
             $lagging = @($AutoServices | Where-Object { $states[$_] -ne 'Running' })
@@ -360,15 +404,17 @@ while ($true) {
             $readyInfo = [ordered]@{
                 bootId = $BootId; readyUtc = Get-Iso (Get-Date); servicesSinceBootSec = $servicesAt; httpSinceBootSec = $httpAt
                 readySinceBootSec = Get-UptimeSec; httpStatus = $httpCode; runtime = $Runtime.status; eval = Get-EvalInfo
-                autoServices = $AutoServices.Count; servicesNotRunning = @($lagging)
+                autoServices = $AutoServices.Count; servicesNotRunning = @($lagging); webServerRestarts = $WebServerRestarts
             }
             Write-ShareFile 'agent\ready.json' ($readyInfo | ConvertTo-Json -Depth 4)
             Write-AgentLog "ready services=$($servicesAt)s http=$($httpAt)s ready=$($readyInfo.readySinceBootSec)s runtime=$($Runtime.status)"
             $Phase = 'done'
         }
     }
-    if ($Phase -notin 'done', 'failed' -and ((Get-Date) - $lastStatus).TotalSeconds -ge 30) {
-        Write-ShareFile 'agent\status.json' ([ordered]@{ bootId = $BootId; utc = Get-Iso (Get-Date); phase = $Phase; services = Get-ServiceStates; http = $httpCode } | ConvertTo-Json)
+    # Heartbeat in every phase (also after ready): the host tells a hung guest from a slow one by it.
+    if (((Get-Date) - $lastStatus).TotalSeconds -ge 30 -or (Get-Date) -lt $lastStatus) {
+        Write-ShareFile 'agent\status.json' ([ordered]@{ bootId = $BootId; utc = Get-Iso (Get-Date); uptimeSec = Get-UptimeSec; phase = $Phase
+                services = Get-ServiceStates; http = $httpCode; webServerRestarts = $WebServerRestarts; commands = $Running.Count } | ConvertTo-Json)
         $lastStatus = Get-Date
     }
     try { Start-QueuedCommands; Update-RunningCommands } catch { Write-AgentLog "command channel error: $($_.Exception.Message)" }

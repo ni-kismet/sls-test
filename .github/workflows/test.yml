@@ -5,7 +5,8 @@ name: test
 #                     (src/build, src/image except config.Dockerfile), on dispatch with base=rebuild, or when the
 #                     reuse base is missing; otherwise seed the existing base of the test package
 #   build  (~15 min reuse, ~90 min rebuild)  sls-build-image with the custom seed tests/seed/Seed.ps1, pushed
-#   start  (~10 min, fresh runner)  sls-start-server from the registry by digest, checks, the seed's -Verify
+#   start  (~20 min, fresh runner)  sls-start-server from the registry by digest, checks, the seed's -Verify, then a
+#                     restart with the stuck web server hook (the guest agent's NIWebServer self-heal)
 
 on:
   push:
@@ -131,6 +132,10 @@ jobs:
           BUILD_OUT: ${{ needs.build.outputs.out }}
           SEED: tests/seed/Seed.ps1
         run: ./tests/Test-SlsActionsRun.ps1
+
+      - name: Web server self-heal (restart with the stuck web server hook)
+        shell: pwsh
+        run: ./tests/Test-SlsSelfHeal.ps1
 
       - name: Logs
         if: failure()

@@ -43,6 +43,20 @@ Get-CimInstance Win32_Service | Where-Object { $_.DisplayName -match '(?i)^NI |N
     Export-Csv -Path "$Dest\ni-services.csv" -NoTypeInformation -Encoding ascii
 Note 'ni services'
 
+# Process tree and listening ports: which web server child hangs, and who holds port 80. Command lines are redacted
+# of passwords (the web server setup gets the admin password as pass:<value>).
+$procs = @('   PID   PPID created (UTC)          working set  cpu time command line')
+$procs += Get-CimInstance Win32_Process | Sort-Object ParentProcessId, ProcessId | ForEach-Object {
+    $created = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('u') } else { '' }
+    $cmd = if ($_.CommandLine) { $_.CommandLine -replace '(?i)(pass:|password[=: ]+)\S+', '$1***' } else { $_.Name }
+    '{0,6} {1,6} {2,-20} {3,8:N0}MB {4,8:N1}s {5}' -f $_.ProcessId, $_.ParentProcessId, $created, ($_.WorkingSetSize / 1MB),
+        (($_.KernelModeTime + $_.UserModeTime) / 1e7), $cmd
+}
+Set-Content -Path "$Dest\processes.txt" -Value $procs -Encoding ascii
+Note 'processes'
+& netstat.exe -ano 2>&1 | Set-Content -Path "$Dest\netstat.txt" -Encoding ascii
+Note 'netstat'
+
 $nipkg = Join-Path $env:ProgramFiles 'National Instruments\NI Package Manager\nipkg.exe'
 if (Test-Path $nipkg) { & $nipkg list-installed 2>&1 | Set-Content -Path "$Dest\nipkg-installed.txt" -Encoding ascii; Note 'nipkg list-installed' }
 

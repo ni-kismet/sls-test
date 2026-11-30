@@ -168,6 +168,10 @@ deletes versions older than 45 days (dry run by default), always keeping the flo
   `hang-retries`, `max-attempts`, `reject-cpus`). Both actions classify the host CPU as `crashy`, `reliable` or `unknown` with
   [src/ci/host-cpus.tsv](src/ci/host-cpus.tsv) (`cpu-stability` output; a warning annotation for crashy CPUs and a
   notice for unknown ones). See [Host CPU records](#host-cpu-records) to update the table from CI runs.
+- NIWebServer sometimes hangs in StartPending on these hosts. The guest agent kills its process tree and starts it
+  again after 3 minutes, once per boot (`webServerRestarts` in the agent's `ready.json` and `status.json`, logged in
+  `docker logs`); `docker inspect -f '{{json .State.Health.Log}}'` shows why the healthcheck fails (agent phase and
+  services not running, guest IP or the failing HTTP request).
 - A first push with the `GITHUB_TOKEN` of a public repository creates a public package. The image contains the
   web admin password (`test` unless you set another).
 
