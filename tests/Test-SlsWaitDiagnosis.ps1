@@ -23,6 +23,10 @@ function Set-AgentStatus([string]$WebServer, [int]$Restarts = 0) {
             services = [ordered]@{ 'NI Skyline Service Manager' = 'Running'; NIWebServer = $WebServer } } | ConvertTo-Json)
 }
 function Set-AgentExit([int]$Code) { Set-FakeFile /usr/local/bin/sls-exec "#!/bin/sh`nexit $Code`n" -Executable }
+# Stub curl for Test-SlsGuestHttp: prints the HTTP code like -w '%{http_code}', the error on stderr, exits with $Exit.
+function Set-GuestHttp([string]$Code, [int]$Exit = 0, [string]$Err = '') {
+    Set-FakeFile /usr/local/bin/curl "#!/bin/sh`nprintf %s '$Code'`n$(if ($Err) { "echo '$Err' >&2" })`nexit $Exit`n" -Executable
+}
 function Get-WaitError([hashtable]$Wait) {
     try { Wait-SlsServer ([pscustomobject]@{ Name = $name }) @Wait | Out-Null; return '' } catch { return $_.Exception.Message }
 }
@@ -62,14 +66,24 @@ try {
     $e = Get-WaitError @{ TimeoutSec = 8; StuckWebServerSec = 3 }
     Check ((Get-SlsStartFailure $e) -eq 'healthy-timeout') "running web server -> healthy-timeout ($(($e -split "`n")[0]))"
 
-    # Ready but not healthy and the agent picks up no command: guest-unresponsive; an answering agent keeps waiting.
+    # Ready but not healthy, no HTTP answer and the agent picks up no command: guest-unresponsive. An answering agent or
+    # guest HTTP keeps waiting (an old agent can take minutes to pick up a command while the module services start).
     Set-FakeFile /shared/agent/ready.json '{"bootId":"b","readySinceBootSec":52.1}'
+    Set-GuestHttp '000' 28 'curl: (28) Connection timed out after 10002 milliseconds'
     $e = Get-WaitError @{ TimeoutSec = 10; UnresponsiveSec = 3 }
     Check ((Get-SlsStartFailure $e) -eq 'healthy-timeout') "ready, agent answering -> healthy-timeout ($(($e -split "`n")[0]))"
     Set-AgentExit 124
+    Set-GuestHttp '401'
+    Check ((Test-SlsGuestHttp $name) -eq 'answering 401') "Test-SlsGuestHttp answering ($(Test-SlsGuestHttp $name))"
+    $e = Get-WaitError @{ TimeoutSec = 12; UnresponsiveSec = 3 }
+    Check ((Get-SlsStartFailure $e) -eq 'healthy-timeout') "ready, agent silent, HTTP answering -> healthy-timeout ($(($e -split "`n")[0]))"
+    Set-GuestHttp '000' 7 'curl: (7) Failed to connect to 10.0.2.99 port 80 after 1 ms: Connection refused'
+    Check ((Test-SlsGuestHttp $name) -eq 'refused') "Test-SlsGuestHttp refused ($(Test-SlsGuestHttp $name))"
+    Set-GuestHttp '000' 28 'curl: (28) Connection timed out after 10002 milliseconds'
+    Check ((Test-SlsGuestHttp $name) -like 'silent: curl exit 28*') "Test-SlsGuestHttp silent ($(Test-SlsGuestHttp $name))"
     $sw.Restart()
     $e = Get-WaitError @{ TimeoutSec = 60; UnresponsiveSec = 4 }
-    Check ((Get-SlsStartFailure $e) -eq 'guest-unresponsive' -and $sw.Elapsed.TotalSeconds -lt 30) "ready, agent silent -> guest-unresponsive in $([math]::Round($sw.Elapsed.TotalSeconds)) s ($(($e -split "`n")[0]))"
+    Check ((Get-SlsStartFailure $e) -eq 'guest-unresponsive' -and $sw.Elapsed.TotalSeconds -lt 30) "ready, agent and HTTP silent -> guest-unresponsive in $([math]::Round($sw.Elapsed.TotalSeconds)) s ($(($e -split "`n")[0]))"
     Check ($e -match 'agent: ready 52\.1 s after boot') 'guest-unresponsive error has the ready time'
     Check ((Test-SlsGuestAgent $name -TimeoutSec 2) -eq 'unresponsive') 'Test-SlsGuestAgent unresponsive'
 

@@ -177,6 +177,22 @@ function Test-SlsGuestAgent {
     return $(if ($LASTEXITCODE -eq 0) { 'responsive' } else { 'unresponsive' })
 }
 
+function Test-SlsGuestHttp {
+    <#
+    .SYNOPSIS
+    Whether the guest answers HTTP on its IP, from inside the container: 'answering <code>', 'refused' (the guest's TCP
+    stack works, the web server is not listening), or 'silent: <reason>' (timeout, unreachable, no guest IP).
+    #>
+    param([Parameter(Mandatory, Position = 0)]$Server, [int]$TimeoutSec = 10)
+    $name = if ($Server -is [string]) { $Server } else { $Server.Name }
+    $r = "$(& docker exec $name sh -c 'ip=$(cat /run/shm/qemu.ip 2>/dev/null); [ -n "$ip" ] || { echo "noip"; exit 0; }; code=$(curl -sSv -o /dev/null -m "$1" -w "%{http_code}" "http://$ip/niauth/v1/user" 2>/tmp/sls-http.err); rc=$?; echo "$rc $code $(grep -iE "refused|^curl: " /tmp/sls-http.err | head -c 300 | tr "\n" " ")"' _ $TimeoutSec 2>&1)".Trim()
+    if ($r -eq 'noip') { return 'silent: no guest IP' }
+    $rc, $code, $err = $r -split ' ', 3
+    if ($rc -eq '0' -and $code -match '^[1-5]\d\d$') { return "answering $code" }
+    if ($err -match 'refused') { return 'refused' }
+    return "silent: curl exit $rc $err".Trim()
+}
+
 function Get-SlsStartDiagnosis {
     <#
     .SYNOPSIS
@@ -225,8 +241,9 @@ function Wait-SlsServer {
     server hang seen on GitHub runners, which never recovers. Counted again after each restart by the agent
     (webServerRestarts in agent/status.json).
     .PARAMETER UnresponsiveSec
-    Fail when the guest stops reporting (agent/status.json unchanged, or ready but not healthy) for this long and the
-    guest agent then does not pick up a command within 30 s (0 = off): a guest hang.
+    Fail when the guest stops reporting (agent/status.json unchanged, or ready but not healthy) for this long, does not
+    answer HTTP on its IP (Test-SlsGuestHttp) and the guest agent then does not pick up a command within 30 s (0 = off):
+    a guest hang.
     #>
     param([Parameter(Mandatory, Position = 0)]$Server, [int]$TimeoutSec = 900, [int]$StuckWebServerSec = 0,
         [int]$UnresponsiveSec = 0)
@@ -266,8 +283,11 @@ function Wait-SlsServer {
                 if ($ready -and $null -eq $readySeen) { $readySeen = $now }
                 $silent = if ($ready) { $now - [math]::Max($readySeen, $statusSeen) } elseif ($st -and $phase -ne 'failed') { $now - $statusSeen } else { 0 }
                 if ($silent -ge $UnresponsiveSec -and $now -ge $nextProbe) {
-                    if ((Test-SlsGuestAgent $name -TimeoutSec 30) -eq 'unresponsive') {
-                        throw "guest unresponsive in ${name}: no agent status for $([math]::Round($silent)) s and no command pick-up within 30 s (guest hang):`n$(Get-SlsStartDiagnosis $Server)`n$(Get-SlsDockerLogTail $name)"
+                    # A slow guest still answers HTTP (or refuses it); the agent can take minutes to pick up a command
+                    # while the module services start, so it alone does not prove a hang.
+                    $http = Test-SlsGuestHttp $name
+                    if ($http -like 'silent*' -and (Test-SlsGuestAgent $name -TimeoutSec 30) -eq 'unresponsive') {
+                        throw "guest unresponsive in ${name}: no agent status for $([math]::Round($silent)) s, guest HTTP $($http -replace '^silent: ', ''), no command pick-up within 30 s (guest hang):`n$(Get-SlsStartDiagnosis $Server)`n$(Get-SlsDockerLogTail $name)"
                     }
                     $nextProbe = $sw.Elapsed.TotalSeconds + 60
                 }
@@ -541,5 +561,5 @@ function Test-SlsServiceCoverage {
 }
 
 Export-ModuleMember -Function Start-SlsServer, Get-SlsServer, Wait-SlsServer, Restart-SlsServer, Wait-SlsCondition, Invoke-SlsApi, Invoke-SlsGuest,
-    Save-SlsLogs, Stop-SlsServer, Get-SlsAgentFile, Test-SlsServiceCoverage, Test-SlsGuestAgent, Get-SlsStartDiagnosis,
+    Save-SlsLogs, Stop-SlsServer, Get-SlsAgentFile, Test-SlsServiceCoverage, Test-SlsGuestAgent, Test-SlsGuestHttp, Get-SlsStartDiagnosis,
     Get-SlsStartFailure

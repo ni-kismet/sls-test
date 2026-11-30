@@ -40,8 +40,8 @@ inputs:
     default: '1'
   hang-retries:
     description: >-
-      New containers after a guest hang while starting (NIWebServer stuck in StartPending for 5 minutes, or the guest
-      agent unresponsive for 3 minutes; failure webserver-stuck / guest-unresponsive).
+      New containers after a guest hang while starting (NIWebServer stuck in StartPending for 5 minutes, or no agent
+      status, HTTP or command pick-up for 3 minutes; failure webserver-stuck / guest-unresponsive).
     default: '1'
   replace:
     description: Remove an existing container of the same name first ('true'/'false').

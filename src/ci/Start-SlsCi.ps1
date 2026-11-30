@@ -26,7 +26,8 @@ failure of each failed attempt, comma separated, also after a successful retry),
   exited              the container exited or disappeared
   runtime-settings    the guest agent could not apply the runtime settings
   webserver-stuck     NIWebServer stayed StartPending for -StuckWebServerSec (a guest web server hang)
-  guest-unresponsive  the guest stopped reporting for -UnresponsiveSec and its agent picks up no command (a guest hang)
+  guest-unresponsive  the guest stopped reporting for -UnresponsiveSec, does not answer HTTP and its agent picks up no
+                      command (a guest hang)
   unhealthy           the container healthcheck reported unhealthy
   healthy-timeout     not healthy within -TimeoutSec
   services            healthy, but services did not answer within -ServicesTimeoutSec (with bugchecks 0: a guest hang

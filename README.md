@@ -90,8 +90,8 @@ check out this repository.
 
 Advanced: `name` (`sls`), `ram` (`8G`), `cpu` (`4`), `healthy-timeout-minutes`, `services-timeout-minutes`,
 `crash-retries` (`1`: a new container after a Windows bugcheck while starting), `hang-retries` (`1`: a new container
-after a guest hang while starting: NIWebServer stuck in StartPending for 5 minutes, or the guest agent unresponsive
-for 3 minutes), `replace`, `registry-token`, `host-prep`, `min-free-gb`.
+after a guest hang while starting: NIWebServer stuck in StartPending for 5 minutes, or no guest agent status, HTTP
+answer or command pick-up for 3 minutes), `replace`, `registry-token`, `host-prep`, `min-free-gb`.
 
 Outputs: `base-url`, `container`, `pull-sec`, `healthy-sec`, `ready-sec`, `attempts`, `bugchecks`, `hangs`, `crash`,
 `failure`, `failure-detail` (first line of the error), `attempt-failures` (failure of each failed attempt, also after a
