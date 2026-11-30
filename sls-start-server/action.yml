@@ -2,7 +2,7 @@ name: sls-start-server
 description: >
   Start a SystemLink Server container on a GitHub-hosted Ubuntu runner and wait until it is usable: pull (when not
   local), start, wait for the healthcheck and (default) every migration-coverage API, start once more after a guest
-  crash. Exports SLS_BASE_URL and SLS_CONTAINER to later steps. On failure collect logs with sls-collect-logs.
+  crash or hang. Exports SLS_BASE_URL and SLS_CONTAINER to later steps. On failure collect logs with sls-collect-logs.
 
 inputs:
   image:
@@ -37,6 +37,11 @@ inputs:
     default: '10'
   crash-retries:
     description: New containers after a Windows bugcheck or an exited container while starting.
+    default: '1'
+  hang-retries:
+    description: >-
+      New containers after a guest hang while starting (NIWebServer stuck in StartPending for 5 minutes, or the guest
+      agent unresponsive for 3 minutes; failure webserver-stuck / guest-unresponsive).
     default: '1'
   replace:
     description: Remove an existing container of the same name first ('true'/'false').
@@ -76,6 +81,12 @@ outputs:
   bugchecks:
     description: Windows bugchecks seen while starting (all attempts).
     value: ${{ steps.start.outputs.bugchecks }}
+  hangs:
+    description: Guest hangs seen while starting (all attempts; webserver-stuck or guest-unresponsive).
+    value: ${{ steps.start.outputs.hangs }}
+  attempt-failures:
+    description: Failure of each failed start attempt, comma separated (also after a successful retry).
+    value: ${{ steps.start.outputs.attempt-failures }}
   log-dir:
     description: Folder with the logs of failed start attempts (<name>-a<n>); pass it to sls-collect-logs as path.
     value: ${{ steps.start.outputs.log-dir }}
@@ -84,9 +95,12 @@ outputs:
     value: ${{ steps.start.outputs.crash }}
   failure:
     description: >-
-      Why the start failed ('' = started): pull, setup, bugcheck, exited, runtime-settings, unhealthy,
-      healthy-timeout, services or start (see src/ci/Start-SlsCi.ps1).
+      Why the start failed ('' = started): pull, setup, bugcheck, exited, runtime-settings, webserver-stuck,
+      guest-unresponsive, unhealthy, healthy-timeout, services or start (see src/ci/Start-SlsCi.ps1).
     value: ${{ steps.start.outputs.failure }}
+  failure-detail:
+    description: First line of the error of the failed start ('' = started).
+    value: ${{ steps.start.outputs.failure-detail }}
   host-cpu:
     description: Host CPU model.
     value: ${{ steps.facts.outputs.host-cpu }}
@@ -128,6 +142,7 @@ runs:
         IN_HEALTHY_MIN: ${{ inputs.healthy-timeout-minutes }}
         IN_SERVICES_MIN: ${{ inputs.services-timeout-minutes }}
         IN_CRASH_RETRIES: ${{ inputs.crash-retries }}
+        IN_HANG_RETRIES: ${{ inputs.hang-retries }}
         IN_REPLACE: ${{ inputs.replace }}
         IN_LICENSE_USER: ${{ inputs.license-user }}
         IN_LICENSE_DIR: ${{ steps.prep.outputs.license-dir }}
@@ -137,7 +152,7 @@ runs:
           Image = $env:IN_IMAGE; Name = $env:IN_NAME; Replace = $env:IN_REPLACE -eq 'true'
           Ram = $env:IN_RAM; Cpu = [int]$env:IN_CPU; HttpPort = [int]$env:IN_PORT; WaitFor = $env:IN_WAIT_FOR
           TimeoutSec = [int]$env:IN_HEALTHY_MIN * 60; ServicesTimeoutSec = [int]$env:IN_SERVICES_MIN * 60
-          CrashRetries = [int]$env:IN_CRASH_RETRIES; LicenseUser = $env:IN_LICENSE_USER
+          CrashRetries = [int]$env:IN_CRASH_RETRIES; HangRetries = [int]$env:IN_HANG_RETRIES; LicenseUser = $env:IN_LICENSE_USER
         }
         if ($env:IN_LICENSE_DIR) { $p.LicenseFile = Join-Path $env:IN_LICENSE_DIR 'sls.lic' }
         & "$env:GITHUB_ACTION_PATH/../src/ci/Start-SlsCi.ps1" @p
@@ -152,11 +167,14 @@ runs:
         IN_IMAGE: ${{ inputs.image }}
         ATTEMPTS: ${{ steps.start.outputs.attempts }}
         BUGCHECKS: ${{ steps.start.outputs.bugchecks }}
+        HANGS: ${{ steps.start.outputs.hangs }}
+        ATTEMPT_FAILURES: ${{ steps.start.outputs.attempt-failures }}
         CRASH: ${{ steps.start.outputs.crash }}
         FAILURE: ${{ steps.start.outputs.failure }}
         HEALTHY_SEC: ${{ steps.start.outputs.healthy-sec }}
         READY_SEC: ${{ steps.start.outputs.ready-sec }}
       run: |
         & "$env:GITHUB_ACTION_PATH/../src/ci/Write-SlsHostCpuRecord.ps1" -Event start -Cpu $env:CPU -Stability $env:STABILITY `
-          "outcome=$env:OUTCOME" "image=$env:IN_IMAGE" "attempts=$env:ATTEMPTS" "bugchecks=$env:BUGCHECKS" "crash=$env:CRASH" `
-          "failure=$env:FAILURE" "healthy_sec=$env:HEALTHY_SEC" "ready_sec=$env:READY_SEC"
+          "outcome=$env:OUTCOME" "image=$env:IN_IMAGE" "attempts=$env:ATTEMPTS" "bugchecks=$env:BUGCHECKS" "hangs=$env:HANGS" `
+          "attempt_failures=$env:ATTEMPT_FAILURES" "crash=$env:CRASH" "failure=$env:FAILURE" "healthy_sec=$env:HEALTHY_SEC" `
+          "ready_sec=$env:READY_SEC"

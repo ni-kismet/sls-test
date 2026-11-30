@@ -12,22 +12,26 @@ it already has it. Waits for:
   services  healthy plus one read-only call per migration resource answering (Test-SlsServiceCoverage, waits up to
             -ServicesTimeoutSec for services still starting)
   none      returns after docker run
-A Windows bugcheck or an exited container while starting is retried up to -CrashRetries times with a new container
-(the failed container's logs go below -LogDir); other failures (timeout, runtime settings failure) are not retried.
+A Windows bugcheck or an exited container while starting is retried up to -CrashRetries times, a guest hang
+(webserver-stuck, guest-unresponsive) up to -HangRetries times, each with a new container (the failed container's
+logs go below -LogDir/<name>-a<n>); other failures (timeout, runtime settings failure) are not retried.
 
-GitHub step outputs: base-url, container, http-port, pull-sec, healthy-sec, ready-sec, attempts, bugchecks, crash (the
-last bugcheck's stop code), failure, log-dir. Exported to later steps (GITHUB_ENV): SLS_BASE_URL, SLS_CONTAINER,
-SLS_HTTP_PORT. failure is empty on success, else why the last attempt failed:
-  pull              docker pull failed
-  setup             a container of the same name exists (without -Replace)
-  bugcheck          Windows bugcheck (also one found after a service coverage failure)
-  exited            the container exited or disappeared
-  runtime-settings  the guest agent could not apply the runtime settings
-  unhealthy         the container healthcheck reported unhealthy
-  healthy-timeout   not healthy within -TimeoutSec
-  services          healthy, but services did not answer within -ServicesTimeoutSec (with bugchecks 0: a guest hang
-                    or a broken image)
-  start             any other error while starting
+GitHub step outputs: base-url, container, http-port, pull-sec, healthy-sec, ready-sec, attempts, bugchecks, hangs,
+crash (the last bugcheck's stop code), failure, failure-detail (first line of the last error), attempt-failures (the
+failure of each failed attempt, comma separated, also after a successful retry), log-dir. Exported to later steps
+(GITHUB_ENV): SLS_BASE_URL, SLS_CONTAINER, SLS_HTTP_PORT. failure is empty on success, else why the last attempt failed:
+  pull                docker pull failed
+  setup               a container of the same name exists (without -Replace)
+  bugcheck            Windows bugcheck (also one found after a service coverage failure)
+  exited              the container exited or disappeared
+  runtime-settings    the guest agent could not apply the runtime settings
+  webserver-stuck     NIWebServer stayed StartPending for -StuckWebServerSec (a guest web server hang)
+  guest-unresponsive  the guest stopped reporting for -UnresponsiveSec and its agent picks up no command (a guest hang)
+  unhealthy           the container healthcheck reported unhealthy
+  healthy-timeout     not healthy within -TimeoutSec
+  services            healthy, but services did not answer within -ServicesTimeoutSec (with bugchecks 0: a guest hang
+                      or a broken image)
+  start               any other error while starting
 
 .EXAMPLE
 pwsh src/ci/Start-SlsCi.ps1 -Image ghcr.io/ni-kismet/sls-server:26.5-migration -Name sls
@@ -43,6 +47,11 @@ param(
     [int]$TimeoutSec = 900,
     [int]$ServicesTimeoutSec = 600,
     [int]$CrashRetries = 1,
+    [int]$HangRetries = 1,
+    # Guest hang detection (0 = off); see Wait-SlsServer. Healthy runtime boots run NIWebServer 10-26 s after the
+    # agent starts and are healthy within 320 s of docker run.
+    [int]$StuckWebServerSec = 300,
+    [int]$UnresponsiveSec = 180,
     [string]$Volume = '',
     [string]$LicenseUser = $env:SLS_LICENSE_USER,
     # Comma separated license files (mounted read-only, placed in the guest before ready).
@@ -59,14 +68,10 @@ function Write-CiOutput([Collections.IDictionary]$Values) {
 function Add-Summary([string[]]$Lines) {
     if ($env:GITHUB_STEP_SUMMARY) { $Lines -join "`n" | Add-Content $env:GITHUB_STEP_SUMMARY -Encoding utf8 } else { $Lines | Write-Host }
 }
-function Get-StartFailure([string]$Message) {
-    $first = ($Message -split "`n")[0]
-    if ($first -match 'Windows bugcheck') { return 'bugcheck' }
-    if ($first -match 'is (exited|gone|dead)\b') { return 'exited' }
-    if ($first -match 'runtime settings failed') { return 'runtime-settings' }
-    if ($first -match 'is unhealthy') { return 'unhealthy' }
-    if ($first -match 'not healthy after') { return 'healthy-timeout' }
-    return 'start'
+function Get-FirstLine([string]$Message) {
+    $l = ($Message -split "`n")[0].Trim()
+    if ($l.Length -gt 300) { $l = $l.Substring(0, 300) + '...' }
+    return $l
 }
 
 $password = if ($env:SLS_ADMIN_PASSWORD) { $env:SLS_ADMIN_PASSWORD } else { 'test' }
@@ -101,27 +106,36 @@ if ("$(& docker inspect -f '{{.Name}}' $Name 2>$null)".Trim()) {
     Stop-SlsServer $Name
 }
 
-$attempts = 0; $bugchecks = 0; $server = $null; $healthySec = $null; $crashCode = ''
-for ($n = 1; $n -le $CrashRetries + 1; $n++) {
+$attempts = 0; $bugchecks = 0; $crashes = 0; $hangs = 0; $server = $null; $healthySec = $null; $crashCode = ''
+$attemptFailures = @()
+for ($n = 1; ; $n++) {
     $attempts = $n
     $sw.Restart()
     try {
         $server = Start-SlsServer -Image $Image -Name $Name @credArgs -Ram $Ram -Cpu $Cpu -HttpPort $HttpPort `
-            -Volume $Volume -LicenseUser $LicenseUser -LicenseFile $licenses -TimeoutSec $TimeoutSec -NoWait:($WaitFor -eq 'none')
+            -Volume $Volume -LicenseUser $LicenseUser -LicenseFile $licenses -TimeoutSec $TimeoutSec `
+            -StuckWebServerSec $StuckWebServerSec -UnresponsiveSec $UnresponsiveSec -NoWait:($WaitFor -eq 'none')
         $healthySec = if ($WaitFor -eq 'none') { $null } else { [math]::Round($sw.Elapsed.TotalSeconds, 1) }
         break
     } catch {
         $msg = $_.Exception.Message
-        $crash = $msg -match 'bugcheck|is exited|is gone|is dead'
-        if ($msg -match 'bugcheck') { $bugchecks++; if ($msg -match 'bugcheck in \S+ \(([^)]*)\)') { $crashCode = $matches[1] } }
-        Write-Host "::warning::start attempt $n of $($CrashRetries + 1) failed: $(($msg -split "`n")[0])"
+        $failure = Get-SlsStartFailure $msg
+        $attemptFailures += $failure
+        if ($failure -eq 'bugcheck') { $bugchecks++; if ($msg -match 'bugcheck in \S+ \(([^)]*)\)') { $crashCode = $matches[1] } }
+        $retry = switch ($failure) {
+            { $_ -in 'bugcheck', 'exited' } { $crashes++; $crashes -le $CrashRetries }
+            { $_ -in 'webserver-stuck', 'guest-unresponsive' } { $hangs++; $hangs -le $HangRetries }
+            default { $false }
+        }
+        Write-Host "::warning::start attempt $n failed ($failure)$(if ($retry) { ', starting a new container' }): $(Get-FirstLine $msg)"
+        Write-Host $msg
         $dir = Join-Path $LogDir "$Name-a$n"
         try { Save-SlsLogs $Name -Path $dir -TimeoutSec 120 | Out-Null } catch { Write-Host "log collection failed: $($_.Exception.Message)" }
-        if (-not $crash -or $n -gt $CrashRetries) {
-            $failure = Get-StartFailure $msg
-            Write-CiOutput ([ordered]@{ container = $Name; 'pull-sec' = $pullSec; attempts = $attempts; bugchecks = $bugchecks; crash = $crashCode
-                    failure = $failure; 'log-dir' = $LogDir })
-            Add-Summary @("SystemLink Server ``$Image`` failed to start after $attempts attempt(s) ($bugchecks bugcheck(s), $failure): $(($msg -split "`n")[0])")
+        if (-not $retry) {
+            Write-CiOutput ([ordered]@{ container = $Name; 'pull-sec' = $pullSec; attempts = $attempts; bugchecks = $bugchecks; hangs = $hangs
+                    crash = $crashCode; failure = $failure; 'failure-detail' = (Get-FirstLine $msg); 'attempt-failures' = ($attemptFailures -join ',')
+                    'log-dir' = $LogDir })
+            Add-Summary @("SystemLink Server ``$Image`` failed to start after $attempts attempt(s) ($bugchecks bugcheck(s), $hangs hang(s); $($attemptFailures -join ', ')): $(Get-FirstLine $msg)")
             throw
         }
         Stop-SlsServer $Name
@@ -139,7 +153,8 @@ if ($WaitFor -eq 'services') {
         $panic = "$(& docker exec $Name sh -c 'cat ${STORAGE:-/storage}/sls-panic.txt 2>/dev/null' 2>$null)".Trim()
         if ($panic) { $failure = 'bugcheck'; $bugchecks++; $crashCode = $panic }
         Write-CiOutput ([ordered]@{ container = $Name; 'pull-sec' = $pullSec; 'healthy-sec' = $healthySec; attempts = $attempts
-                bugchecks = $bugchecks; crash = $crashCode; failure = $failure; 'log-dir' = $LogDir })
+                bugchecks = $bugchecks; hangs = $hangs; crash = $crashCode; failure = $failure; 'failure-detail' = (Get-FirstLine $msg)
+                'attempt-failures' = ($attemptFailures -join ','); 'log-dir' = $LogDir })
         Add-Summary @("SystemLink Server ``$Image`` was healthy after $healthySec s but not ready ($failure): $(($msg -split "`n")[0])")
         throw
     }
@@ -150,8 +165,9 @@ if ($env:GITHUB_ENV) {
     Add-Content $env:GITHUB_ENV -Value "SLS_BASE_URL=$($server.BaseUrl)", "SLS_CONTAINER=$Name", "SLS_HTTP_PORT=$($server.HttpPort)" -Encoding utf8
 }
 Write-CiOutput ([ordered]@{ 'base-url' = $server.BaseUrl; container = $Name; 'http-port' = $server.HttpPort; 'pull-sec' = $pullSec
-        'healthy-sec' = $healthySec; 'ready-sec' = $readySec; attempts = $attempts; bugchecks = $bugchecks; crash = $crashCode
-        failure = ''; 'log-dir' = $LogDir })
+        'healthy-sec' = $healthySec; 'ready-sec' = $readySec; attempts = $attempts; bugchecks = $bugchecks; hangs = $hangs; crash = $crashCode
+        failure = ''; 'failure-detail' = ''; 'attempt-failures' = ($attemptFailures -join ','); 'log-dir' = $LogDir })
 $cov = if ($coverage) { ' services: ' + (($coverage | ForEach-Object { "$($_.Resource) $($_.Result)" }) -join ', ') } else { '' }
-Add-Summary @("SystemLink Server ``$Image`` as ``$Name`` at $($server.BaseUrl): pull $pullSec s, healthy $healthySec s, ready ($WaitFor) $readySec s, $attempts attempt(s), $bugchecks bugcheck(s).$cov")
+$retried = if ($attemptFailures) { " (failed before: $($attemptFailures -join ', '))" } else { '' }
+Add-Summary @("SystemLink Server ``$Image`` as ``$Name`` at $($server.BaseUrl): pull $pullSec s, healthy $healthySec s, ready ($WaitFor) $readySec s, $attempts attempt(s)$retried, $bugchecks bugcheck(s), $hangs hang(s).$cov")
 Write-Host "SystemLink Server $Name ready at $($server.BaseUrl)"

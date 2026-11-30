@@ -89,12 +89,14 @@ check out this repository.
 | `license-b64`, `license-user` | | Optional user-based license file (base64) and the Windows user it was issued to. |
 
 Advanced: `name` (`sls`), `ram` (`8G`), `cpu` (`4`), `healthy-timeout-minutes`, `services-timeout-minutes`,
-`crash-retries` (`1`: a new container after a Windows bugcheck while starting), `replace`, `registry-token`,
-`host-prep`, `min-free-gb`.
+`crash-retries` (`1`: a new container after a Windows bugcheck while starting), `hang-retries` (`1`: a new container
+after a guest hang while starting: NIWebServer stuck in StartPending for 5 minutes, or the guest agent unresponsive
+for 3 minutes), `replace`, `registry-token`, `host-prep`, `min-free-gb`.
 
-Outputs: `base-url`, `container`, `pull-sec`, `healthy-sec`, `ready-sec`, `attempts`, `bugchecks`, `crash`, `failure`,
-`log-dir` (logs of failed start attempts; pass it to `sls-collect-logs` as `path`), `host-cpu`, `cpu-stability`.
-Exports `SLS_BASE_URL` and `SLS_CONTAINER` to later steps.
+Outputs: `base-url`, `container`, `pull-sec`, `healthy-sec`, `ready-sec`, `attempts`, `bugchecks`, `hangs`, `crash`,
+`failure`, `failure-detail` (first line of the error), `attempt-failures` (failure of each failed attempt, also after a
+successful retry), `log-dir` (logs of failed start attempts; pass it to `sls-collect-logs` as `path`), `host-cpu`,
+`cpu-stability`. Exports `SLS_BASE_URL` and `SLS_CONTAINER` to later steps.
 
 ### `sls-build-image`
 
@@ -162,8 +164,8 @@ deletes versions older than 45 days (dry run by default), always keeping the flo
 - Windows Server evaluation: about 180 days after the base build (label `com.ni.sls.windows-eval-expires`).
   SystemLink module evaluations end 45 days after the base build; after that their UI pages are disabled unless you
   pass a license file. Rebuild the base regularly (`build-images` does it weekly).
-- The guest occasionally bugchecks on some host CPUs; start and build retry automatically (`crash-retries`,
-  `max-attempts`, `reject-cpus`). Both actions classify the host CPU as `crashy`, `reliable` or `unknown` with
+- The guest occasionally bugchecks or hangs on some host CPUs; start and build retry automatically (`crash-retries`,
+  `hang-retries`, `max-attempts`, `reject-cpus`). Both actions classify the host CPU as `crashy`, `reliable` or `unknown` with
   [src/ci/host-cpus.tsv](src/ci/host-cpus.tsv) (`cpu-stability` output; a warning annotation for crashy CPUs and a
   notice for unknown ones). See [Host CPU records](#host-cpu-records) to update the table from CI runs.
 - A first push with the `GITHUB_TOKEN` of a public repository creates a public package. The image contains the
@@ -179,7 +181,7 @@ incompatibly. Every record has `event`, `cpu`, `stability`, `time`, `repository`
 | `event` | Logged by | Fields |
 |---------|-----------|--------|
 | `facts` | `sls-start-server`, `sls-build-image` | `hypervisor`, `vcpu`, `mem_gb`, `kvm` (module parameters) |
-| `start` | `sls-start-server`, also on failure | `outcome`, `image`, `attempts`, `bugchecks`, `crash` (stop code), `failure`, `healthy_sec`, `ready_sec` |
+| `start` | `sls-start-server`, also on failure | `outcome`, `image`, `attempts`, `bugchecks`, `hangs`, `attempt_failures`, `crash` (stop code), `failure`, `healthy_sec`, `ready_sec` |
 | `build` | `sls-build-image`, also on failure | `outcome`, `attempts`, `bugchecks`, `config_attempts`, `config_bugchecks`, `minutes` |
 | `collect` | `sls-collect-logs` with `container` | `container`, `status`, `health`, `bugcheck`, `panic`, `guest_agent` (`responsive`, `unresponsive`, `not-started`, `paused`, `stopped`): a crash or hang after start, for example during tests |
 
@@ -188,11 +190,13 @@ gh run view <run-id> -R <owner>/<repo> --log | grep -o 'sls-host-cpu-v1 {.*}' | 
 ```
 
 A CPU with any `bugchecks` > 0 or `"bugcheck": true` is crashy; one with many clean `start`/`build` records and no
-crash is reliable. `failure` says why a start failed: `bugcheck`, `exited`, `runtime-settings`, `unhealthy`,
-`healthy-timeout`, `services` (healthy, then services stopped answering), `pull`, `setup` or `start`. Without a
-bugcheck, `unhealthy`, `healthy-timeout` and `services` usually mean a guest hang (crashy) when the same image starts
-elsewhere; `pull` and `setup` are not about the host. A job without a `collect` record had no crash detected after
-start only if its workflow runs `sls-collect-logs` with the container on failure.
+crash is reliable. `failure` says why a start failed: `bugcheck`, `exited`, `runtime-settings`, `webserver-stuck`,
+`guest-unresponsive`, `unhealthy`, `healthy-timeout`, `services` (healthy, then services stopped answering), `pull`,
+`setup` or `start`; `attempt_failures` lists it for every failed attempt, also when a retry started. Without a
+bugcheck, `webserver-stuck`, `guest-unresponsive`, `unhealthy`, `healthy-timeout` and `services` usually mean a guest
+hang (crashy) when the same image starts elsewhere; `pull` and `setup` are not about the host. A job without a
+`collect` record had no crash detected after start only if its workflow runs `sls-collect-logs` with the container on
+failure.
 
 ## Run a server locally
 

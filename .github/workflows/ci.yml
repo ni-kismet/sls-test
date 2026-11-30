@@ -1,6 +1,7 @@
 name: ci
 
-# Fast checks on every push and PR (about 1 min): actionlint, PowerShell parse + seed contract, shellcheck.
+# Fast checks on every push and PR (about 2 min): actionlint, PowerShell parse + seed contract, shellcheck, start
+# failure detection against a fake container.
 
 on:
   push:
@@ -31,3 +32,7 @@ jobs:
 
       - name: shellcheck
         run: shellcheck -S error src/ci/*.sh src/image/*.sh src/image/bin/*
+
+      - name: Start failure detection (fake container)
+        shell: pwsh
+        run: ./tests/Test-SlsWaitDiagnosis.ps1

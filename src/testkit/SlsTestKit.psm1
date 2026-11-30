@@ -84,6 +84,9 @@ function Start-SlsServer {
         [hashtable]$Env = @{},
         [string[]]$DockerArgs = @(),
         [int]$TimeoutSec = 900,
+        # See Wait-SlsServer (0 = off).
+        [int]$StuckWebServerSec = 0,
+        [int]$UnresponsiveSec = 0,
         [switch]$NoWait
     )
     if ($AdminCredential -and $AdminCredential.UserName -ne 'admin') { throw "AdminCredential: the user name must be 'admin' (got '$($AdminCredential.UserName)')" }
@@ -118,7 +121,7 @@ function Start-SlsServer {
 
     $server = New-SlsServerObject -Name $Name -Image $Image -Credential $cred -LicenseDir $licenseDir
     if (-not $NoWait) {
-        try { Wait-SlsServer $server -TimeoutSec $TimeoutSec | Out-Null }
+        try { Wait-SlsServer $server -TimeoutSec $TimeoutSec -StuckWebServerSec $StuckWebServerSec -UnresponsiveSec $UnresponsiveSec | Out-Null }
         catch { $server | Add-Member -NotePropertyName StartError -NotePropertyValue $_.Exception.Message; throw }
     }
     return $server
@@ -217,23 +220,80 @@ function Wait-SlsServer {
     .SYNOPSIS
     Waits until the container is healthy (guest agent ready, runtime settings applied, API answering). Fails fast when
     the container stops or the agent reports a runtime settings failure. Returns seconds waited.
+    .PARAMETER StuckWebServerSec
+    Fail when the guest agent reports NIWebServer StartPending (phase wait-http) for this long (0 = off): the web
+    server hang seen on GitHub runners, which never recovers. Counted again after each restart by the agent
+    (webServerRestarts in agent/status.json).
+    .PARAMETER UnresponsiveSec
+    Fail when the guest stops reporting (agent/status.json unchanged, or ready but not healthy) for this long and the
+    guest agent then does not pick up a command within 30 s (0 = off): a guest hang.
     #>
-    param([Parameter(Mandatory, Position = 0)]$Server, [int]$TimeoutSec = 900)
+    param([Parameter(Mandatory, Position = 0)]$Server, [int]$TimeoutSec = 900, [int]$StuckWebServerSec = 0,
+        [int]$UnresponsiveSec = 0)
+    $name = $Server.Name
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    $stuckSince = $null; $stuckRestarts = $null
+    $statusKey = ''; $statusSeen = 0.0; $readySeen = $null; $nextProbe = 0.0
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
-        $state = "$(& docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' $Server.Name 2>$null)".Trim()
+        $state = "$(& docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' $name 2>$null)".Trim()
         $status, $health = $state -split '\|', 2
         if ($health -eq 'healthy') { return [math]::Round($sw.Elapsed.TotalSeconds, 1) }
-        if ($status -ne 'running') { throw "container $($Server.Name) is $(if ($status) { $status } else { 'gone' }):`n$(Get-SlsDockerLogTail $Server.Name)" }
+        if ($status -ne 'running') { throw "container $name is $(if ($status) { $status } else { 'gone' }):`n$(Get-SlsDockerLogTail $name)" }
         $rt = Get-SlsAgentFile $Server 'agent/runtime.json'
-        if ($rt -and $rt.status -eq 'failed') { throw "runtime settings failed in $($Server.Name): $($rt.errors -join '; ')" }
+        if ($rt -and $rt.status -eq 'failed') { throw "runtime settings failed in ${name}: $($rt.errors -join '; ')" }
         # Unhealthy only counts after the 15 min start period; a bugcheck while booting is caught here.
-        $panic = "$(& docker exec $Server.Name sh -c 'cat ${STORAGE:-/storage}/sls-panic.txt 2>/dev/null' 2>$null)".Trim()
-        if ($panic) { throw "Windows bugcheck in $($Server.Name) ($panic); the guest is paused, see /storage/sls-panic.ppm:`n$(Get-SlsDockerLogTail $Server.Name)" }
-        if ($health -eq 'unhealthy') { throw "container $($Server.Name) is unhealthy:`n$(Get-SlsStartDiagnosis $Server)`n$(Get-SlsDockerLogTail $Server.Name)" }
+        $panic = "$(& docker exec $name sh -c 'cat ${STORAGE:-/storage}/sls-panic.txt 2>/dev/null' 2>$null)".Trim()
+        if ($panic) { throw "Windows bugcheck in $name ($panic); the guest is paused, see /storage/sls-panic.ppm:`n$(Get-SlsDockerLogTail $name)" }
+        if ($health -eq 'unhealthy') { throw "container $name is unhealthy:`n$(Get-SlsStartDiagnosis $Server)`n$(Get-SlsDockerLogTail $name)" }
+        if ($StuckWebServerSec -gt 0 -or $UnresponsiveSec -gt 0) {
+            $now = $sw.Elapsed.TotalSeconds
+            $st = Get-SlsAgentFile $Server 'agent/status.json'
+            $ready = Get-SlsAgentFile $Server 'agent/ready.json'
+            $phase = Get-SlsJsonValue $st 'phase'
+            if ($StuckWebServerSec -gt 0) {
+                $restarts = Get-SlsJsonValue $st 'webServerRestarts'
+                if (-not $ready -and $phase -eq 'wait-http' -and (Get-SlsJsonValue $st 'services', 'NIWebServer') -eq 'StartPending') {
+                    if ($null -eq $stuckSince -or "$restarts" -ne "$stuckRestarts") { $stuckSince = $now; $stuckRestarts = $restarts }
+                    elseif ($now - $stuckSince -ge $StuckWebServerSec) {
+                        throw "NIWebServer stuck in StartPending for $([math]::Round($now - $stuckSince)) s in $name (guest web server hang):`n$(Get-SlsStartDiagnosis $Server)`n$(Get-SlsDockerLogTail $name)"
+                    }
+                } else { $stuckSince = $null }
+            }
+            if ($UnresponsiveSec -gt 0) {
+                # The agent rewrites status.json every 30 s while starting; images before the heartbeat stop at ready.
+                $key = if ($st) { "$(Get-SlsJsonValue $st 'utc')|$(Get-SlsJsonValue $st 'uptimeSec')" } else { '' }
+                if ($key -ne $statusKey) { $statusKey = $key; $statusSeen = $now }
+                if ($ready -and $null -eq $readySeen) { $readySeen = $now }
+                $silent = if ($ready) { $now - [math]::Max($readySeen, $statusSeen) } elseif ($st -and $phase -ne 'failed') { $now - $statusSeen } else { 0 }
+                if ($silent -ge $UnresponsiveSec -and $now -ge $nextProbe) {
+                    if ((Test-SlsGuestAgent $name -TimeoutSec 30) -eq 'unresponsive') {
+                        throw "guest unresponsive in ${name}: no agent status for $([math]::Round($silent)) s and no command pick-up within 30 s (guest hang):`n$(Get-SlsStartDiagnosis $Server)`n$(Get-SlsDockerLogTail $name)"
+                    }
+                    $nextProbe = $sw.Elapsed.TotalSeconds + 60
+                }
+            }
+        }
         Start-Sleep -Seconds 2
     }
-    throw "container $($Server.Name) not healthy after $TimeoutSec s:`n$(Get-SlsStartDiagnosis $Server)`n$(Get-SlsDockerLogTail $Server.Name)"
+    throw "container $name not healthy after $TimeoutSec s:`n$(Get-SlsStartDiagnosis $Server)`n$(Get-SlsDockerLogTail $name)"
+}
+
+function Get-SlsStartFailure {
+    <#
+    .SYNOPSIS
+    Classifies a Start-SlsServer / Wait-SlsServer error by its first line: bugcheck, exited, runtime-settings,
+    webserver-stuck, guest-unresponsive, unhealthy, healthy-timeout or start (anything else).
+    #>
+    param([Parameter(Mandatory, Position = 0)][AllowEmptyString()][string]$Message)
+    $first = ($Message -split "`n")[0]
+    if ($first -match 'Windows bugcheck') { return 'bugcheck' }
+    if ($first -match 'is (exited|gone|dead)\b') { return 'exited' }
+    if ($first -match 'runtime settings failed') { return 'runtime-settings' }
+    if ($first -match '^NIWebServer stuck in StartPending') { return 'webserver-stuck' }
+    if ($first -match '^guest unresponsive') { return 'guest-unresponsive' }
+    if ($first -match 'is unhealthy') { return 'unhealthy' }
+    if ($first -match 'not healthy after') { return 'healthy-timeout' }
+    return 'start'
 }
 
 function Wait-SlsCondition {
@@ -481,4 +541,5 @@ function Test-SlsServiceCoverage {
 }
 
 Export-ModuleMember -Function Start-SlsServer, Get-SlsServer, Wait-SlsServer, Restart-SlsServer, Wait-SlsCondition, Invoke-SlsApi, Invoke-SlsGuest,
-    Save-SlsLogs, Stop-SlsServer, Get-SlsAgentFile, Test-SlsServiceCoverage, Test-SlsGuestAgent, Get-SlsStartDiagnosis
+    Save-SlsLogs, Stop-SlsServer, Get-SlsAgentFile, Test-SlsServiceCoverage, Test-SlsGuestAgent, Get-SlsStartDiagnosis,
+    Get-SlsStartFailure
