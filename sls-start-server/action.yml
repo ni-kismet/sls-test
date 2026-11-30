@@ -73,6 +73,12 @@ outputs:
   attempts:
     description: Start attempts.
     value: ${{ steps.start.outputs.attempts }}
+  bugchecks:
+    description: Windows bugchecks seen while starting (all attempts).
+    value: ${{ steps.start.outputs.bugchecks }}
+  log-dir:
+    description: Folder with the logs of failed start attempts (<name>-a<n>); pass it to sls-collect-logs as path.
+    value: ${{ steps.start.outputs.log-dir }}
   crash:
     description: Stop code of the last guest bugcheck ('' = none).
     value: ${{ steps.start.outputs.crash }}

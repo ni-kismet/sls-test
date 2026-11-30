@@ -56,12 +56,14 @@ if ($Container) {
         $state = "$(& docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' $Container 2>$null)".Trim()
         $status, $health = $state -split '\|', 2
         $panic = "$(& docker exec $Container sh -c 'cat ${STORAGE:-/storage}/sls-panic.txt 2>/dev/null' 2>$null)".Trim()
-        try {
-            & (Join-Path $PSScriptRoot 'Write-SlsHostCpuRecord.ps1') -Event collect "container=$Container" "status=$status" "health=$health" "bugcheck=$(([bool]$panic).ToString().ToLowerInvariant())" "panic=$panic"
-        } catch { Write-Host "::warning::could not write the host CPU record: $($_.Exception.Message)" }
         Import-Module (Join-Path $src 'testkit/SlsTestKit.psm1') -Force
-        # docker log always; the guest log bundle only while the container runs.
-        try { Save-SlsLogs $Container -Path $dir -TimeoutSec 300 | Out-Null }
+        # responsive, unresponsive (no command pick-up within 30 s), not-started, paused or stopped.
+        $agent = Test-SlsGuestAgent $Container -TimeoutSec 30
+        try {
+            & (Join-Path $PSScriptRoot 'Write-SlsHostCpuRecord.ps1') -Event collect "container=$Container" "status=$status" "health=$health" "bugcheck=$(([bool]$panic).ToString().ToLowerInvariant())" "panic=$panic" "guest_agent=$agent"
+        } catch { Write-Host "::warning::could not write the host CPU record: $($_.Exception.Message)" }
+        # docker log always; the guest log bundle only while the container runs (container-side only when unresponsive).
+        try { Save-SlsLogs $Container -Path $dir -TimeoutSec 300 -GuestAgent $agent | Out-Null }
         catch { Write-Host "::warning::log collection from $Container failed: $($_.Exception.Message)" }
     }
 }

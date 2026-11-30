@@ -137,4 +137,12 @@ jobs:
         uses: ./sls-collect-logs
         with:
           container: sls
+          path: ${{ steps.start.outputs.log-dir }}
           artifact: start-logs
+
+      - name: Logs of retried start attempts
+        if: success() && steps.start.outputs.attempts != '1'
+        uses: ./sls-collect-logs
+        with:
+          path: ${{ steps.start.outputs.log-dir }}
+          artifact: start-retry-logs

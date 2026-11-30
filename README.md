@@ -27,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ni-kismet/sls-test/sls-start-server@v1
+        id: sls
         with:
           image: ghcr.io/<owner>/sls-server:26.5-mydata
       # SLS_BASE_URL=http://127.0.0.1:8080 and SLS_CONTAINER=sls are set; sign in as admin / test.
@@ -35,6 +36,7 @@ jobs:
         uses: ni-kismet/sls-test/sls-collect-logs@v1
         with:
           container: sls
+          path: ${{ steps.sls.outputs.log-dir }}   # logs of failed (retried) start attempts
           artifact: sls-logs
 ```
 
@@ -90,8 +92,9 @@ Advanced: `name` (`sls`), `ram` (`8G`), `cpu` (`4`), `healthy-timeout-minutes`, 
 `crash-retries` (`1`: a new container after a Windows bugcheck while starting), `replace`, `registry-token`,
 `host-prep`, `min-free-gb`.
 
-Outputs: `base-url`, `container`, `pull-sec`, `healthy-sec`, `ready-sec`, `attempts`, `crash`, `failure`, `host-cpu`,
-`cpu-stability`. Exports `SLS_BASE_URL` and `SLS_CONTAINER` to later steps.
+Outputs: `base-url`, `container`, `pull-sec`, `healthy-sec`, `ready-sec`, `attempts`, `bugchecks`, `crash`, `failure`,
+`log-dir` (logs of failed start attempts; pass it to `sls-collect-logs` as `path`), `host-cpu`, `cpu-stability`.
+Exports `SLS_BASE_URL` and `SLS_CONTAINER` to later steps.
 
 ### `sls-build-image`
 
@@ -126,7 +129,9 @@ base build. A build VM that crashes is rebuilt from the install stage, up to `ma
 | `admin-password` | | A custom admin password to check the logs for. |
 
 Drops credentials, disks and license files, then checks the remaining files (also inside zip/tgz) for secrets. It
-uploads only when none is found.
+uploads only when none is found. With `container` it also adds `<name>-<time>-host.txt` (container state with the
+healthcheck log, guest IP, ping and HTTP, QEMU status, the guest agent's files and log, load) and the guest's screen
+(`-screen.ppm`); when the guest agent does not pick up a command within 30 s only the container-side logs are taken.
 
 ## Images and tags
 
@@ -176,7 +181,7 @@ incompatibly. Every record has `event`, `cpu`, `stability`, `time`, `repository`
 | `facts` | `sls-start-server`, `sls-build-image` | `hypervisor`, `vcpu`, `mem_gb`, `kvm` (module parameters) |
 | `start` | `sls-start-server`, also on failure | `outcome`, `image`, `attempts`, `bugchecks`, `crash` (stop code), `failure`, `healthy_sec`, `ready_sec` |
 | `build` | `sls-build-image`, also on failure | `outcome`, `attempts`, `bugchecks`, `config_attempts`, `config_bugchecks`, `minutes` |
-| `collect` | `sls-collect-logs` with `container` | `container`, `status`, `health`, `bugcheck`, `panic`: a crash after start, for example during tests |
+| `collect` | `sls-collect-logs` with `container` | `container`, `status`, `health`, `bugcheck`, `panic`, `guest_agent` (`responsive`, `unresponsive`, `not-started`, `paused`, `stopped`): a crash or hang after start, for example during tests |
 
 ```bash
 gh run view <run-id> -R <owner>/<repo> --log | grep -o 'sls-host-cpu-v1 {.*}' | cut -d' ' -f2- | jq -c .

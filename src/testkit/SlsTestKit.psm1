@@ -149,6 +149,69 @@ function Get-SlsAgentFile($Server, [string]$Path) {
     try { return $t.TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { return $null }
 }
 
+# Property of a parsed agent file, $null when missing (StrictMode forbids reading missing properties).
+function Get-SlsJsonValue($Object, [string[]]$Path) {
+    foreach ($p in $Path) {
+        if ($null -eq $Object) { return $null }
+        $prop = $Object.PSObject.Properties[$p]
+        $Object = if ($prop) { $prop.Value } else { $null }
+    }
+    return $Object
+}
+
+function Test-SlsGuestAgent {
+    <#
+    .SYNOPSIS
+    Whether the guest agent answers its command channel: responsive, unresponsive (no pick-up within -TimeoutSec),
+    not-started (no agent/boot.json yet), paused (Windows bugcheck) or stopped (container not running).
+    #>
+    param([Parameter(Mandatory, Position = 0)]$Server, [int]$TimeoutSec = 30)
+    $name = if ($Server -is [string]) { $Server } else { $Server.Name }
+    if ("$(& docker inspect -f '{{.State.Running}}' $name 2>$null)" -ne 'true') { return 'stopped' }
+    if ("$(& docker exec $name sh -c 'cat ${STORAGE:-/storage}/sls-panic.txt 2>/dev/null' 2>$null)".Trim()) { return 'paused' }
+    if (-not (Get-SlsAgentFile $name 'agent/boot.json')) { return 'not-started' }
+    & docker exec $name sls-exec -t $TimeoutSec -c 'exit 0' *> $null
+    return $(if ($LASTEXITCODE -eq 0) { 'responsive' } else { 'unresponsive' })
+}
+
+function Get-SlsStartDiagnosis {
+    <#
+    .SYNOPSIS
+    A few lines on why a container is not healthy yet: the guest agent's last status (phase, services not running,
+    HTTP) and the last healthcheck result. Added to Wait-SlsServer's errors.
+    #>
+    param([Parameter(Mandatory, Position = 0)]$Server)
+    $name = if ($Server -is [string]) { $Server } else { $Server.Name }
+    $lines = @()
+    $ready = Get-SlsAgentFile $name 'agent/ready.json'
+    $status = Get-SlsAgentFile $name 'agent/status.json'
+    if ($ready) { $lines += "agent: ready $(Get-SlsJsonValue $ready 'readySinceBootSec') s after boot" }
+    if ($status) {
+        $utc = Get-SlsJsonValue $status 'utc'
+        $age = '?'
+        try {
+            $t = if ($utc -is [datetime]) { $utc } else { [datetime]::Parse("$utc", [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind') }
+            $age = [math]::Round(([DateTime]::UtcNow - $t.ToUniversalTime()).TotalSeconds)
+        } catch { }
+        $svc = Get-SlsJsonValue $status 'services'
+        $down = @(if ($svc) { $svc.PSObject.Properties | Where-Object { "$($_.Value)" -ne 'Running' } | ForEach-Object { "$($_.Name)=$($_.Value)" } })
+        $lines += "agent status ($age s old by the host clock): phase $(Get-SlsJsonValue $status 'phase'), http $(Get-SlsJsonValue $status 'http'), not running: $(if ($down) { $down -join ', ' } else { 'none' })"
+    } elseif (-not $ready) {
+        $lines += $(if (Get-SlsAgentFile $name 'agent/boot.json') { 'agent: started, no status yet' } else { 'agent: not started (no agent/boot.json)' })
+    }
+    try {
+        $h = (& docker inspect -f '{{json .State.Health}}' $name 2>$null) -join '' | ConvertFrom-Json
+        $log = Get-SlsJsonValue $h 'Log'
+        if ($log) {
+            $last = @($log)[-1]
+            $out = ("$(Get-SlsJsonValue $last 'Output')" -replace '\s+', ' ').Trim()
+            if ($out.Length -gt 200) { $out = $out.Substring(0, 200) + '...' }
+            $lines += "healthcheck: exit $(Get-SlsJsonValue $last 'ExitCode'), failing streak $(Get-SlsJsonValue $h 'FailingStreak')$(if ($out) { ": $out" })"
+        }
+    } catch { }
+    return $lines -join "`n"
+}
+
 function Wait-SlsServer {
     <#
     .SYNOPSIS
@@ -167,10 +230,10 @@ function Wait-SlsServer {
         # Unhealthy only counts after the 15 min start period; a bugcheck while booting is caught here.
         $panic = "$(& docker exec $Server.Name sh -c 'cat ${STORAGE:-/storage}/sls-panic.txt 2>/dev/null' 2>$null)".Trim()
         if ($panic) { throw "Windows bugcheck in $($Server.Name) ($panic); the guest is paused, see /storage/sls-panic.ppm:`n$(Get-SlsDockerLogTail $Server.Name)" }
-        if ($health -eq 'unhealthy') { throw "container $($Server.Name) is unhealthy:`n$(Get-SlsDockerLogTail $Server.Name)" }
+        if ($health -eq 'unhealthy') { throw "container $($Server.Name) is unhealthy:`n$(Get-SlsStartDiagnosis $Server)`n$(Get-SlsDockerLogTail $Server.Name)" }
         Start-Sleep -Seconds 2
     }
-    throw "container $($Server.Name) not healthy after $TimeoutSec s:`n$(Get-SlsDockerLogTail $Server.Name)"
+    throw "container $($Server.Name) not healthy after $TimeoutSec s:`n$(Get-SlsStartDiagnosis $Server)`n$(Get-SlsDockerLogTail $Server.Name)"
 }
 
 function Wait-SlsCondition {
@@ -261,8 +324,15 @@ function Save-SlsLogs {
     .SYNOPSIS
     Collects the guest logs (sls-logs) and the container log into -Path. Returns the files written. After a Windows
     bugcheck it adds sls-panic.txt and the last screen (sls-panic.ppm) and skips the guest logs (the guest is paused).
+    .DESCRIPTION
+    Also writes <name>-<stamp>-host.txt (container state, guest IP/ping/HTTP, QEMU status, the healthcheck's verdict,
+    the agent's files, load and top processes), <name>-<stamp>-screen.ppm (the guest's screen) and the sls-logs
+    progress (-sls-logs.txt). When the guest agent does not pick up a command within 30 s (-GuestAgent unresponsive,
+    see Test-SlsGuestAgent) only the container-side files are archived instead of waiting out -TimeoutSec.
     #>
-    param([Parameter(Mandatory, Position = 0)]$Server, [string]$Path = '.', [int]$TimeoutSec = 600)
+    param([Parameter(Mandatory, Position = 0)]$Server, [string]$Path = '.', [int]$TimeoutSec = 600,
+        # Result of Test-SlsGuestAgent when the caller already has it (probed here otherwise).
+        [string]$GuestAgent)
     $name = if ($Server -is [string]) { $Server } else { $Server.Name }
     New-Item -ItemType Directory -Force -Path $Path | Out-Null
     $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
@@ -278,16 +348,75 @@ function Save-SlsLogs {
         if ($LASTEXITCODE -eq 0 -and (Test-Path $dest)) { $files += $dest; if ($f -like '*.txt') { $panic = (Get-Content $dest -Raw).Trim() } }
     }
     $running = "$(& docker inspect -f '{{.State.Running}}' $name 2>$null)" -eq 'true'
+    if ($running -and -not $GuestAgent) { $GuestAgent = Test-SlsGuestAgent $name -TimeoutSec 30 }
+    $hostTxt = Join-Path $Path "$name-$stamp-host.txt"
+    try { Save-SlsHostDiagnostics $name -File $hostTxt -GuestAgent $GuestAgent; $files += $hostTxt }
+    catch { Write-Warning "host diagnostics of ${name} failed: $($_.Exception.Message)" }
+    if ($running -and -not $panic) {
+        $screen = Join-Path $Path "$name-$stamp-screen.ppm"
+        & docker exec $name sh -c 'echo "screendump /tmp/sls-screen.ppm" | nc -q 1 -U "${SLS_MONITOR_SOCK:-/run/shm/monitor.sock}" >/dev/null 2>&1; sleep 1; test -s /tmp/sls-screen.ppm' 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            & docker cp "${name}:/tmp/sls-screen.ppm" $screen 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) { $files += $screen }
+            & docker exec $name rm -f /tmp/sls-screen.ppm 2>&1 | Out-Null
+        }
+    }
     # Images before the sls-logs bugcheck check would wait out -TimeoutSec on the paused guest.
     if ($panic) { Write-Warning "Windows bugcheck in ${name} ($panic): skipping guest logs" }
     elseif ($running) {
-        $progress = & docker exec $name sls-logs -t $TimeoutSec -o /tmp/sls-logs.tgz 2>&1
+        # sls-logs archives the container-side files either way; a short timeout skips the unresponsive guest.
+        $t = if ($GuestAgent -eq 'unresponsive') { Write-Warning "guest agent of ${name} unresponsive: container-side logs only"; 5 } else { $TimeoutSec }
+        $progress = & docker exec $name sls-logs -t $t -o /tmp/sls-logs.tgz 2>&1
+        $progressTxt = Join-Path $Path "$name-$stamp-sls-logs.txt"
+        $progress | ForEach-Object { "$_" } | Set-Content $progressTxt
+        $files += $progressTxt
         $tgz = Join-Path $Path "$name-$stamp-logs.tgz"
         & docker cp "${name}:/tmp/sls-logs.tgz" $tgz 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) { $files += $tgz; & docker exec $name rm -f /tmp/sls-logs.tgz 2>&1 | Out-Null }
         else { Write-Warning "sls-logs failed in ${name}: $($progress -join ' | ')" }
     }
     return $files
+}
+
+# Container-side diagnostics script for Save-SlsHostDiagnostics (bash in the container; every tool is optional).
+$script:HostDiagnosticsScript = @'
+ip=$(cat /run/shm/qemu.ip 2>/dev/null)
+sock=${SLS_MONITOR_SOCK:-/run/shm/monitor.sock}
+echo "== container $(date -u +%Y-%m-%dT%H:%M:%SZ), guest ip: ${ip:-none}"
+echo "== qemu: $( [ -S "$sock" ] && echo 'info status' | nc -q 1 -U "$sock" 2>/dev/null | tr -d '\r' | grep -o 'VM status: .*' | head -n 1)"
+if [ -n "$ip" ]; then
+  if command -v ping >/dev/null; then echo "== ping $ip"; ping -c 3 -W 1 "$ip" 2>&1 | tail -n 2; fi
+  echo "== http://$ip/niauth/v1/user: $(curl -s -o /dev/null -m 5 -w '%{http_code} in %{time_total}s' "http://$ip/niauth/v1/user" 2>&1)"
+fi
+echo "== healthcheck"
+/run/sls-healthcheck.sh 2>&1 | tail -n 5
+echo "exit ${PIPESTATUS[0]}"
+echo "== /shared/agent"
+ls -la --time-style=+%Y-%m-%dT%H:%M:%S /shared/agent 2>&1
+for f in boot runtime status ready; do
+  [ -s "/shared/agent/$f.json" ] && { echo "== $f.json"; tr -d '\r' < "/shared/agent/$f.json"; echo; }
+done
+echo "== agent.log (last 25 lines)"
+tail -n 25 /shared/agent/agent.log 2>/dev/null | tr -d '\r'
+echo "== command queue"
+ls -la --time-style=+%Y-%m-%dT%H:%M:%S /shared/cmd /shared/cmd-out 2>&1 | head -n 30
+echo "== load: $(cat /proc/loadavg)"
+command -v free >/dev/null && free -m
+if command -v ps >/dev/null; then echo "== top processes"; ps -eo pid,pcpu,pmem,etime,args --sort=-pcpu 2>/dev/null | head -n 12 | cut -c1-200; fi
+'@
+
+function Save-SlsHostDiagnostics {
+    # Writes the container's state (with the healthcheck log) and the container-side diagnostics to -File.
+    param([Parameter(Mandatory, Position = 0)][string]$Name, [Parameter(Mandatory)][string]$File, [string]$GuestAgent)
+    $lines = @("== host $([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')): $(hostname), load $((Get-Content /proc/loadavg -ErrorAction SilentlyContinue) -join '')",
+        "== guest agent: $(if ($GuestAgent) { $GuestAgent } else { 'not probed' })", '== docker state')
+    $lines += (& docker inspect -f '{{json .State}}' $Name 2>&1) | ForEach-Object { "$_" }
+    if ("$(& docker inspect -f '{{.State.Running}}' $Name 2>$null)" -eq 'true') {
+        # Passed base64-encoded: no quoting through docker exec, and nothing in the script can consume it from stdin.
+        $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($script:HostDiagnosticsScript -replace "`r", '')))
+        $lines += & docker exec $Name timeout 60 bash -c 'eval "$(printf %s "$1" | base64 -d)"' _ $b64 2>&1 | ForEach-Object { "$_" }
+    }
+    $lines | Set-Content $File
 }
 
 function Stop-SlsServer {
@@ -352,4 +481,4 @@ function Test-SlsServiceCoverage {
 }
 
 Export-ModuleMember -Function Start-SlsServer, Get-SlsServer, Wait-SlsServer, Restart-SlsServer, Wait-SlsCondition, Invoke-SlsApi, Invoke-SlsGuest,
-    Save-SlsLogs, Stop-SlsServer, Get-SlsAgentFile, Test-SlsServiceCoverage
+    Save-SlsLogs, Stop-SlsServer, Get-SlsAgentFile, Test-SlsServiceCoverage, Test-SlsGuestAgent, Get-SlsStartDiagnosis

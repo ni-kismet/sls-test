@@ -13,7 +13,8 @@ Events:
   start    sls-start-server, also on failure: outcome, image, attempts, bugchecks, crash, failure, healthy_sec,
            ready_sec
   build    sls-build-image, also on failure: outcome, attempts, bugchecks, config_attempts, config_bugchecks, minutes
-  collect  sls-collect-logs with a container (a crash after start): container, status, health, bugcheck, panic
+  collect  sls-collect-logs with a container (a crash after start): container, status, health, bugcheck, panic,
+           guest_agent
 
 Find them in a run: gh run view <run-id> -R <owner/repo> --log | grep -o 'sls-host-cpu-v1 {.*}' | cut -d' ' -f2-
 
